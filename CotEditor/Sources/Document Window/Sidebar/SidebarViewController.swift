@@ -40,6 +40,7 @@ final class SidebarViewController: SidebarTabViewController {
     
     var document: DirectoryDocument
     var selectedPane: SidebarPane  { SidebarPane(rawValue: self.selectedTabViewItemIndex) ?? .fileBrowser }
+    var fileBrowserViewController: FileBrowserViewController?  { self.tabViewItems[safe: SidebarPane.fileBrowser.rawValue]?.viewController as? FileBrowserViewController }
     
     
     // MARK: Lifecycle
@@ -115,7 +116,7 @@ private extension SidebarPane {
             case .fileBrowser:
                 FileBrowserViewController(document: document)
             case .find:
-                NSHostingController(rootView: FolderFindView(model: FolderFinder(document: document)))
+                NSHostingController(rootView: FolderFindView(model: document.folderFinder))
         }
     }
 }

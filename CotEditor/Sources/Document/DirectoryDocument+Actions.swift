@@ -186,6 +186,13 @@ extension DirectoryDocument {
     
     // MARK: Directory Document Actions
     
+    /// Opens a new native window tab in the directory document.
+    @IBAction func newWindowForTab(_ sender: Any?) {
+        
+        self.openNewTab()
+    }
+    
+    
     /// Validates the document history toolbar group.
     @objc func navigateDocumentHistory(_ sender: NSToolbarItemGroup) {
         

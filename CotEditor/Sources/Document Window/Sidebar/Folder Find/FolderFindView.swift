@@ -118,6 +118,12 @@ struct FolderFindView: View {
             NSWorkspace.shared.activateFileViewerSelecting([file.fileURL])
         }
         
+        Button(.init("Open in New Tab", table: "Document", comment: "verb; menu item"), systemImage: "plus.rectangle.on.rectangle") {
+            Task {
+                await self.model.document.openDocument(at: file.fileURL, inNewTab: true)
+            }
+        }
+        
         Button(.init("Open in New Window", table: "Document", comment: "verb; menu item"), systemImage: "macwindow.badge.plus") {
             self.model.document.openInNewWindow(fileURL: file.fileURL)
         }

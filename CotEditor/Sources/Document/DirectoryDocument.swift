@@ -35,24 +35,74 @@ final class DirectoryDocument: NSDocument {
     private enum SerializationKey {
         
         static let currentDocument = "currentDocument"
+        static let openDocuments = "openDocuments"
     }
     
     
     // MARK: Public Properties
     
+    /// Whether opening a file from the folder sidebar should create a new native tab by default.
+    static var prefersOpeningInTab: Bool {
+        
+        DocumentWindow.userTabbingPreference != .manual
+    }
+    
     private(set) var fileNode: FileNode?
     private(set) weak var currentDocument: DataDocument?
     var documentHistory = DocumentHistory()
     
-    weak var fileBrowserViewController: FileBrowserViewController?
+    /// The shared folder find model for all tabs of this directory document.
+    var folderFinder: FolderFinder {
+        
+        if let cachedFolderFinder {
+            return cachedFolderFinder
+        }
+        let finder = FolderFinder(document: self)
+        self.cachedFolderFinder = finder
+        return finder
+    }
+    
+    /// The window controllers owned by this directory document.
+    var directoryWindowControllers: [DocumentWindowController] {
+        
+        self.windowControllers.compactMap { $0 as? DocumentWindowController }
+    }
+    
+    /// The file URLs currently displayed in all open tabs of this directory document.
+    var tabFileURLs: [URL] {
+        
+        self.directoryWindowControllers.compactMap { $0.fileDocument?.fileURL }
+    }
     
     
     // MARK: Private Properties
     
     private var documents: [DataDocument] = []
-    private var windowController: DocumentWindowController?  { self.windowControllers.first as? DocumentWindowController }
+    private weak var lastActiveWindowController: DocumentWindowController?
+    private var cachedFolderFinder: FolderFinder?
     
     private var documentObserver: NotificationCenter.ObservationToken?
+    
+    /// The currently active window controller for this directory document.
+    private var activeWindowController: DocumentWindowController? {
+        
+        if let mainController = NSApp.mainWindow?.windowController as? DocumentWindowController,
+           self.directoryWindowControllers.contains(where: { $0 === mainController })
+        {
+            return mainController
+        }
+        if let keyController = NSApp.keyWindow?.windowController as? DocumentWindowController,
+           self.directoryWindowControllers.contains(where: { $0 === keyController })
+        {
+            return keyController
+        }
+        if let lastActiveWindowController,
+           self.directoryWindowControllers.contains(where: { $0 === lastActiveWindowController })
+        {
+            return lastActiveWindowController
+        }
+        return self.directoryWindowControllers.first
+    }
     
     
     // MARK: Document Methods
@@ -79,9 +129,21 @@ final class DirectoryDocument: NSDocument {
     }
     
     
+    override var windowForSheet: NSWindow? {
+        
+        self.activeWindowController?.window ?? super.windowForSheet
+    }
+    
+    
     override func encodeRestorableState(with coder: NSCoder, backgroundQueue queue: OperationQueue) {
         
         super.encodeRestorableState(with: coder, backgroundQueue: queue)
+        
+        let orderedURLs = self.orderedTabWindowControllers().compactMap { $0.fileDocument?.fileURL }
+        let openBookmarks = orderedURLs.compactMap { try? $0.bookmarkData(options: .withSecurityScope) }
+        if !openBookmarks.isEmpty {
+            coder.encode(openBookmarks, forKey: SerializationKey.openDocuments)
+        }
         
         if let fileURL = self.currentDocument?.fileURL,
            let bookmarkData = try? fileURL.bookmarkData(options: .withSecurityScope)
@@ -95,34 +157,52 @@ final class DirectoryDocument: NSDocument {
         
         super.restoreState(with: coder)
         
-        // restore the last opened document
-        var isStale = false
-        guard
-            let fileURL,
-            let bookmarkData = coder.decodeObject(of: NSData.self, forKey: SerializationKey.currentDocument) as? Data,
-            let documentURL = try? URL(resolvingBookmarkData: bookmarkData, options: .withSecurityScope, bookmarkDataIsStale: &isStale),
-            fileURL.isAncestor(of: documentURL),
-            documentURL.isReachable
-        else { return }
+        guard let fileURL else { return }
+        
+        func resolveBookmark(_ data: Data) -> URL? {
+            var isStale = false
+            guard
+                let documentURL = try? URL(resolvingBookmarkData: data, options: .withSecurityScope, bookmarkDataIsStale: &isStale),
+                fileURL.isAncestor(of: documentURL),
+                documentURL.isReachable
+            else { return nil }
+            
+            return documentURL
+        }
+        
+        let openURLs = (coder.decodeArrayOfObjects(ofClass: NSData.self, forKey: SerializationKey.openDocuments) as? [Data])?
+            .compactMap(resolveBookmark) ?? []
+        let currentURL = (coder.decodeObject(of: NSData.self, forKey: SerializationKey.currentDocument) as? Data)
+            .flatMap(resolveBookmark)
+        
+        guard !openURLs.isEmpty || currentURL != nil else { return }
         
         Task {
-            await self.openDocument(at: documentURL)
-            self.fileBrowserViewController?.selectCurrentDocument()
+            for url in openURLs {
+                await self.openDocument(at: url, inNewTab: true, recordsHistory: false)
+            }
+            if let currentURL {
+                await self.openDocument(at: currentURL, inNewTab: openURLs.isEmpty ? false : nil, recordsHistory: false)
+            }
+            self.activeWindowController?.fileBrowserViewController?.selectCurrentDocument()
         }
     }
     
     
     override func makeWindowControllers() {
         
-        self.addWindowController(DocumentWindowController(directoryDocument: self))
+        if self.windowControllers.isEmpty {
+            let windowController = DocumentWindowController(directoryDocument: self)
+            self.addWindowController(windowController)
+            self.lastActiveWindowController = windowController
+        }
         
         NotificationCenter.default.post(DidMakeWindowMessage(), subject: self)
         
-        // observe document updates for the edited marker in the close button
+        // observe document updates for the edited marker in the close button and native tabs
         if self.documentObserver == nil {
             self.documentObserver = NotificationCenter.default.addObserver(for: TextDocument.DidUpdateChangeMessage.self) { [unowned self] _ in
-                let hasEditedDocuments = self.documents.contains(where: \.isDocumentEdited)
-                self.windowController?.setDocumentEdited(hasEditedDocuments)
+                self.updateEditedStates()
             }
         }
     }
@@ -136,7 +216,7 @@ final class DirectoryDocument: NSDocument {
         
         MainActor.assumeIsolated {
             self.fileNode = FileNode(file: file)
-            self.windowController?.synchronizeWindowTitleWithDocumentName()
+            self.synchronizeTabTitles()
         }
     }
     
@@ -169,11 +249,39 @@ final class DirectoryDocument: NSDocument {
     override func shouldCloseWindowController(_ windowController: NSWindowController, delegate: Any?, shouldClose shouldCloseSelector: Selector?, contextInfo: UnsafeMutableRawPointer?) {
         
         Task {
+            let documentsToCheck: [DataDocument] = if self.directoryWindowControllers.count > 1,
+                                                      let closingController = windowController as? DocumentWindowController
+            {
+                if let fileDocument = closingController.fileDocument,
+                   fileDocument.isDocumentEdited,
+                   !self.directoryWindowControllers.contains(where: { $0 !== closingController && $0.fileDocument === fileDocument })
+                {
+                    [fileDocument]
+                } else {
+                    []
+                }
+            } else {
+                self.documents.filter(\.isDocumentEdited)
+            }
+            
+            let targetController = (windowController as? DocumentWindowController) ?? self.activeWindowController
+            
             // save unsaved changes in the file documents before closing
             var canClose = true
-            for document in self.documents where document.isDocumentEdited {
+            for document in documentsToCheck {
+                let previousController = document.windowController
+                if previousController == nil {
+                    document.windowController = targetController
+                }
+                
                 // ask to the user one-by-one
-                guard await document.canClose() else {
+                let allowed = await document.canClose()
+                
+                if previousController == nil {
+                    document.windowController = nil
+                }
+                
+                guard allowed else {
                     canClose = false
                     break
                 }
@@ -191,7 +299,10 @@ final class DirectoryDocument: NSDocument {
         for document in self.documents {
             document.close()
         }
-        
+        self.documents.removeAll()
+        self.currentDocument = nil
+        self.lastActiveWindowController = nil
+        self.cachedFolderFinder = nil
         self.documentObserver = nil
     }
     
@@ -281,15 +392,22 @@ final class DirectoryDocument: NSDocument {
     ///   - fileURL: The file URL of the document to open.
     ///   - asPlainText: If `true`, the document is forcibly opened as a plain text file.
     ///   - prefersOriginal: If `true`, opens the alias destination only if the URL already has permission. Otherwise, opens the original file.
+    ///   - inNewTab: Whether to open the document in a new native window tab; `nil` respects the user's window tabbing preference.
+    ///   - sourceWindowController: The window controller that initiated opening the document, if any.
     ///   - recordsHistory: If `true`, records the opened document in the document history.
     /// - Returns: Return `true` if the document of the given file did successfully open.
-    @discardableResult func openDocument(at fileURL: URL, asPlainText: Bool = false, prefersOriginal: Bool = false, recordsHistory: Bool = true) async -> Bool {
+    @discardableResult func openDocument(at fileURL: URL, asPlainText: Bool = false, prefersOriginal: Bool = false, inNewTab: Bool? = nil, sourceWindowController: DocumentWindowController? = nil, recordsHistory: Bool = true) async -> Bool {
         
-        if let currentDocument,
-           fileURL == currentDocument.fileURL,
-           !asPlainText || currentDocument is TextDocument
+        let sourceController = sourceWindowController ?? self.activeWindowController
+        
+        if let activeDocument = sourceController?.fileDocument ?? self.currentDocument,
+           fileURL == activeDocument.fileURL,
+           !asPlainText || activeDocument is TextDocument
         {
-            return true  // already open
+            if let sourceController {
+                self.selectWindowController(sourceController)
+            }
+            return true  // already open and active
         }
         
         // open alias target if the URL already has permission
@@ -298,20 +416,46 @@ final class DirectoryDocument: NSDocument {
            let resolvedURL = try? URL(resolvingAliasFileAt: fileURL),
            (try? resolvedURL.isReadable) == true
         {
-            if let currentDocument,
-               resolvedURL == currentDocument.fileURL,
-               !asPlainText || currentDocument is TextDocument
+            if let activeDocument = sourceController?.fileDocument ?? self.currentDocument,
+               resolvedURL == activeDocument.fileURL,
+               !asPlainText || activeDocument is TextDocument
             {
-                return true  // already open
+                if let sourceController {
+                    self.selectWindowController(sourceController)
+                }
+                return true  // already open and active
             }
             
             fileURL = resolvedURL
         }
         
+        // switch to an existing tab if the file is already open in another tab of this directory document
+        if let existingController = self.directoryWindowControllers.first(where: { $0.fileDocument?.fileURL == fileURL }),
+           let existingDocument = existingController.fileDocument
+        {
+            if !asPlainText || existingDocument is TextDocument {
+                self.selectWindowController(existingController)
+                if let sourceController, sourceController !== existingController {
+                    sourceController.fileBrowserViewController?.selectCurrentDocument()
+                }
+                if recordsHistory {
+                    self.recordDocumentHistory(document: existingDocument, opensAsPlainText: asPlainText)
+                }
+                return true
+            }
+        }
+        
+        let opensInNewTab = inNewTab ?? Self.prefersOpeningInTab
+        let previewControllerToReplace = self.directoryWindowControllers.first(where: { $0.fileDocument?.fileURL == fileURL && $0.fileDocument is PreviewDocument })
+        
         // existing document
         if let document = NSDocumentController.shared.document(for: fileURL) as? TextDocument {
             if self.documents.contains(document) {
-                self.changeFrontmostDocument(to: document)
+                self.display(document,
+                             inNewTab: opensInNewTab,
+                             sourceController: sourceController,
+                             replacingController: previewControllerToReplace,
+                             isNewlyOpened: false)
                 if recordsHistory {
                     self.recordDocumentHistory(document: document, opensAsPlainText: asPlainText)
                 }
@@ -345,12 +489,121 @@ final class DirectoryDocument: NSDocument {
         self.documents.append(document)
         NSDocumentController.shared.addDocument(document)
         
-        self.changeFrontmostDocument(to: document)
+        self.display(document,
+                     inNewTab: opensInNewTab,
+                     sourceController: sourceController,
+                     replacingController: previewControllerToReplace,
+                     isNewlyOpened: true)
         if recordsHistory {
             self.recordDocumentHistory(document: document, opensAsPlainText: asPlainText)
         }
         
         return true
+    }
+    
+    
+    /// Opens a new empty native window tab in this directory document.
+    ///
+    /// - Parameter sourceWindowController: The tab window controller to attach the new tab to.
+    /// - Returns: The newly created window controller.
+    @discardableResult func openNewTab(relativeTo sourceWindowController: DocumentWindowController? = nil) -> DocumentWindowController {
+        
+        let sourceController = sourceWindowController ?? self.activeWindowController
+        let newController = self.makeTabbedWindowController(document: nil, relativeTo: sourceController)
+        
+        self.lastActiveWindowController = newController
+        self.currentDocument = nil
+        self.synchronizeTabTitles()
+        self.updateEditedStates()
+        
+        return newController
+    }
+    
+    
+    /// Updates state when one of this directory document's window controllers becomes active.
+    ///
+    /// - Parameter windowController: The window controller that became active.
+    func windowControllerDidBecomeActive(_ windowController: DocumentWindowController) {
+        
+        guard self.directoryWindowControllers.contains(where: { $0 === windowController }) else { return }
+        
+        self.lastActiveWindowController = windowController
+        self.currentDocument = windowController.fileDocument
+    }
+    
+    
+    /// Cleans up tab state when one of this directory document's window controllers closes.
+    ///
+    /// - Parameter windowController: The window controller that is closing.
+    func windowControllerWillClose(_ windowController: DocumentWindowController) {
+        
+        let closingDocument = windowController.fileDocument
+        windowController.fileDocument = nil
+        
+        if let closingDocument,
+           !self.directoryWindowControllers.contains(where: { $0 !== windowController && $0.fileDocument === closingDocument })
+        {
+            closingDocument.windowController = nil
+            closingDocument.close()
+            self.documents.removeFirst(element: closingDocument)
+        }
+        
+        if self.lastActiveWindowController === windowController {
+            let remaining = self.directoryWindowControllers.filter { $0 !== windowController }
+            let nextController: DocumentWindowController? = if let selectedWindow = windowController.window?.tabGroup?.selectedWindow,
+                                                               selectedWindow !== windowController.window,
+                                                               let selectedController = remaining.first(where: { $0.window === selectedWindow })
+            {
+                selectedController
+            } else {
+                remaining.first
+            }
+            
+            self.lastActiveWindowController = nextController
+            self.currentDocument = nextController?.fileDocument
+        }
+        
+        self.synchronizeTabTitles()
+        self.updateEditedStates()
+        self.invalidateRestorableState()
+    }
+    
+    
+    /// Updates titles and tooltips for all open tabs of this directory document.
+    func synchronizeTabTitles() {
+        
+        for windowController in self.directoryWindowControllers {
+            windowController.synchronizeWindowTitleWithDocumentName()
+        }
+    }
+    
+    
+    /// Synchronizes folder expansion in sibling file browsers of this directory document.
+    ///
+    /// - Parameters:
+    ///   - node: The folder node whose expansion state changed.
+    ///   - isExpanded: Whether the folder is now expanded.
+    ///   - source: The file browser where the expansion change originated.
+    func didToggleFolderExpansion(_ node: FileNode, isExpanded: Bool, from source: FileBrowserViewController) {
+        
+        for browser in self.fileBrowserViewControllers where browser !== source {
+            browser.setFolderExpansion(node, isExpanded: isExpanded)
+        }
+    }
+    
+    
+    /// Notifies sibling file browsers that a node's children were updated by another tab's file browser.
+    ///
+    /// - Parameters:
+    ///   - node: The node whose children changed.
+    ///   - source: The file browser that already applied the update.
+    func notifySiblingFileBrowsers(at node: FileNode?, excluding source: FileBrowserViewController) {
+        
+        guard let node else { return }
+        
+        for browser in self.fileBrowserViewControllers where browser !== source {
+            browser.didUpdateNode(at: node)
+        }
     }
     
     
@@ -445,7 +698,7 @@ final class DirectoryDocument: NSDocument {
             throw InvalidNameError.newLine
         }
         
-        let isCurrentDocument = self.currentDocument?.fileURL == node.file.fileURL
+        let openDocument = self.documents.first { $0.fileURL == node.file.fileURL }
         let newURL = node.file.fileURL.deletingLastPathComponent().appending(component: name)
         
         do {
@@ -456,12 +709,13 @@ final class DirectoryDocument: NSDocument {
             throw error
         }
         
-        if isCurrentDocument, let document = self.currentDocument as? TextDocument {
+        if let document = openDocument as? TextDocument {
             // -> At this point, the document hasn’t updated its fileURL yet.
             document.invalidateSyntax(filename: name)
         }
         
         node.rename(with: name)
+        self.synchronizeTabTitles()
     }
     
     
@@ -566,15 +820,32 @@ final class DirectoryDocument: NSDocument {
         }
         
         if !documentsToClose.isEmpty {
-            if let currentDocument, documentsToClose.contains(where: { $0 === currentDocument }) {
-                self.windowController?.fileDocument = nil
-                self.currentDocument = nil
+            let affectedControllers = self.directoryWindowControllers.filter { controller in
+                guard let fileDocument = controller.fileDocument else { return false }
+                return documentsToClose.contains(where: { $0 === fileDocument })
+            }
+            
+            for controller in affectedControllers {
+                controller.fileDocument?.windowController = nil
+                controller.fileDocument = nil
+                
+                if self.directoryWindowControllers.count > 1 {
+                    controller.close()
+                    self.removeWindowController(controller)
+                } else {
+                    controller.fileBrowserViewController?.clearSelection()
+                }
             }
             
             for document in documentsToClose {
+                document.windowController = nil
                 self.documents.removeFirst(element: document)
                 document.close()
             }
+            
+            self.currentDocument = self.activeWindowController?.fileDocument
+            self.synchronizeTabTitles()
+            self.updateEditedStates()
             self.invalidateRestorableState()
         }
         
@@ -587,9 +858,12 @@ final class DirectoryDocument: NSDocument {
     /// - Parameter fileURL: The file URL to reveal.
     func revealInFileBrowser(fileURL: URL) {
         
-        guard let fileBrowserViewController else { return assertionFailure() }
+        guard
+            let windowController = self.activeWindowController,
+            let fileBrowserViewController = windowController.fileBrowserViewController
+        else { return assertionFailure() }
         
-        (self.windowController?.contentViewController as? WindowContentViewController)?.showFileBrowser(nil)
+        (windowController.contentViewController as? WindowContentViewController)?.showFileBrowser(nil)
         
         guard fileBrowserViewController.revealFile(at: fileURL) else {
             return self.presentErrorAsSheet(CocoaError.error(.fileNoSuchFile, url: fileURL))
@@ -637,11 +911,20 @@ final class DirectoryDocument: NSDocument {
         
         if let document = self.documents.first(where: { $0.fileURL == fileURL }) {
             // detach the document from the receiver
-            if document === self.currentDocument {
-                self.windowController?.fileDocument = nil
-                self.currentDocument = nil
+            let hostingControllers = self.directoryWindowControllers.filter { $0.fileDocument === document }
+            for controller in hostingControllers {
+                controller.fileDocument = nil
+                if self.directoryWindowControllers.count > 1 {
+                    controller.close()
+                    self.removeWindowController(controller)
+                } else {
+                    controller.fileBrowserViewController?.clearSelection()
+                }
             }
             self.documents.removeFirst(element: document)
+            self.currentDocument = self.activeWindowController?.fileDocument
+            self.synchronizeTabTitles()
+            self.updateEditedStates()
             self.invalidateRestorableState()
             
             if let document = document as? TextDocument {
@@ -670,12 +953,12 @@ final class DirectoryDocument: NSDocument {
     /// - Parameter item: The history item to open.
     func openDocumentHistoryItem(_ item: DocumentHistory.Item) async {
         
-        let didOpen = await self.openDocument(at: item.url, asPlainText: item.entry.opensAsPlainText, recordsHistory: false)
+        let didOpen = await self.openDocument(at: item.url, asPlainText: item.entry.opensAsPlainText, inNewTab: false, recordsHistory: false)
         
         guard didOpen else { return }
         
         self.documentHistory.select(item)
-        self.fileBrowserViewController?.selectCurrentDocument()
+        self.activeWindowController?.fileBrowserViewController?.selectCurrentDocument()
     }
     
     
@@ -717,6 +1000,35 @@ final class DirectoryDocument: NSDocument {
     }
     
     
+    /// All file browser view controllers across open tabs of this directory document.
+    private var fileBrowserViewControllers: [FileBrowserViewController] {
+        
+        self.directoryWindowControllers.compactMap(\.fileBrowserViewController)
+    }
+    
+    
+    /// Returns window controllers ordered according to their native macOS tab bar order.
+    private func orderedTabWindowControllers() -> [DocumentWindowController] {
+        
+        let controllers = self.directoryWindowControllers
+        guard let tabWindows = self.activeWindowController?.window?.tabGroup?.windows else {
+            return controllers
+        }
+        
+        var ordered: [DocumentWindowController] = []
+        for window in tabWindows {
+            if let controller = controllers.first(where: { $0.window === window }) {
+                ordered.append(controller)
+            }
+        }
+        for controller in controllers where !ordered.contains(where: { $0 === controller }) {
+            ordered.append(controller)
+        }
+        
+        return ordered
+    }
+    
+    
     /// Notifies file node update to the UI.
     ///
     /// - Parameter node: The node whose children were changed.
@@ -724,27 +1036,139 @@ final class DirectoryDocument: NSDocument {
         
         guard let node else { return }
         
-        self.fileBrowserViewController?.didUpdateNode(at: node)
+        for fileBrowser in self.fileBrowserViewControllers {
+            fileBrowser.didUpdateNode(at: node)
+        }
     }
     
     
-    /// Changes the frontmost document.
+    /// Displays the given document either in a new native tab or in an existing tab window controller.
     ///
-    /// - Parameter document: The document to bring frontmost.
-    private func changeFrontmostDocument(to document: DataDocument) {
+    /// - Parameters:
+    ///   - document: The document to display.
+    ///   - inNewTab: Whether to open a new native tab when the active tab already displays a document.
+    ///   - sourceController: The window controller where the open action originated.
+    ///   - replacingController: A window controller displaying a preview of the same URL to replace in place, if any.
+    ///   - isNewlyOpened: Whether the document is being displayed for the first time.
+    private func display(_ document: DataDocument, inNewTab: Bool, sourceController: DocumentWindowController?, replacingController: DocumentWindowController?, isNewlyOpened: Bool) {
         
         assert(self.documents.contains(document))
         
-        // remove window controller from current document
-        self.windowController?.fileDocument?.windowController = nil
-        
-        document.windowController = self.windowController
-        self.windowController?.fileDocument = document
-        self.currentDocument = document
-        document.makeWindowControllers()
+        if let replacingController {
+            self.assign(document, to: replacingController, isNewlyOpened: isNewlyOpened)
+            self.selectWindowController(replacingController)
+            replacingController.fileBrowserViewController?.selectCurrentDocument()
+            if let sourceController, sourceController !== replacingController {
+                sourceController.fileBrowserViewController?.selectCurrentDocument()
+            }
+            
+        } else if let sourceController {
+            if inNewTab, sourceController.fileDocument != nil {
+                let newController = self.makeTabbedWindowController(document: document, relativeTo: sourceController)
+                document.windowController = newController
+                if isNewlyOpened {
+                    document.makeWindowControllers()
+                }
+                self.lastActiveWindowController = newController
+                self.currentDocument = document
+                newController.fileBrowserViewController?.selectCurrentDocument()
+                sourceController.fileBrowserViewController?.selectCurrentDocument()
+            } else {
+                self.assign(document, to: sourceController, isNewlyOpened: isNewlyOpened)
+                self.selectWindowController(sourceController)
+            }
+            
+        } else {
+            self.currentDocument = document
+        }
         
         // clean-up
         self.disposeUnusedDocuments()
+        self.synchronizeTabTitles()
+        self.updateEditedStates()
+    }
+    
+    
+    /// Assigns a document to an existing window controller, replacing any previous document shown in that tab.
+    ///
+    /// - Parameters:
+    ///   - document: The document to display in the window controller.
+    ///   - windowController: The target window controller.
+    ///   - isNewlyOpened: Whether the document is being displayed for the first time.
+    private func assign(_ document: DataDocument, to windowController: DocumentWindowController, isNewlyOpened: Bool) {
+        
+        windowController.fileDocument?.windowController = nil
+        document.windowController = windowController
+        windowController.fileDocument = document
+        self.lastActiveWindowController = windowController
+        self.currentDocument = document
+        if isNewlyOpened {
+            document.makeWindowControllers()
+        }
+    }
+    
+    
+    /// Creates a new window controller and attaches it as a native macOS tab next to the source window controller.
+    ///
+    /// - Parameters:
+    ///   - document: The initial file document for the tab, or `nil` for an empty tab.
+    ///   - sourceController: The window controller whose tab group the new tab joins.
+    /// - Returns: The newly created window controller.
+    private func makeTabbedWindowController(document: DataDocument?, relativeTo sourceController: DocumentWindowController?) -> DocumentWindowController {
+        
+        let newController = DocumentWindowController(document: document, directoryDocument: self)
+        if let sourceController {
+            newController.copySidebarState(from: sourceController)
+        }
+        
+        self.addWindowController(newController)
+        
+        if let sourceWindow = sourceController?.window,
+           let newWindow = newController.window
+        {
+            sourceWindow.addTabbedWindow(newWindow, ordered: .above)
+            sourceWindow.tabGroup?.selectedWindow = newWindow
+            if sourceWindow.isVisible {
+                newWindow.makeKeyAndOrderFront(nil)
+            }
+        } else {
+            newController.showWindow(nil)
+        }
+        
+        return newController
+    }
+    
+    
+    /// Selects and brings the given window controller's native tab to the front.
+    ///
+    /// - Parameter windowController: The window controller to activate.
+    private func selectWindowController(_ windowController: DocumentWindowController) {
+        
+        self.lastActiveWindowController = windowController
+        self.currentDocument = windowController.fileDocument
+        
+        if let window = windowController.window {
+            window.tabGroup?.selectedWindow = window
+            if window.isVisible || window.tabGroup?.windows.contains(where: \.isVisible) == true {
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
+    }
+    
+    
+    /// Updates the edited indicator on each window controller and its native tab.
+    private func updateEditedStates() {
+        
+        let controllers = self.directoryWindowControllers
+        if controllers.count == 1, let onlyController = controllers.first {
+            let hasEditedDocuments = self.documents.contains(where: \.isDocumentEdited)
+            onlyController.setDocumentEdited(hasEditedDocuments)
+            return
+        }
+        
+        for controller in controllers {
+            controller.setDocumentEdited(controller.fileDocument?.isDocumentEdited ?? false)
+        }
     }
     
     
@@ -764,8 +1188,14 @@ final class DirectoryDocument: NSDocument {
     /// Disposes unused documents.
     private func disposeUnusedDocuments() {
         
-        // -> postpone closing opened document if edited
-        for document in self.documents where !document.isDocumentEdited && document != self.currentDocument {
+        let displayedDocuments = self.directoryWindowControllers.compactMap(\.fileDocument)
+        
+        // -> postpone closing opened document if edited or displayed in an open tab
+        for document in self.documents
+        where !document.isDocumentEdited
+           && document !== self.currentDocument
+           && !displayedDocuments.contains(where: { $0 === document })
+        {
             document.close()
             self.documents.removeFirst(element: document)
         }

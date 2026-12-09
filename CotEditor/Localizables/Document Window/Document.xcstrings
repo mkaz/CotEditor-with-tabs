@@ -13599,6 +13599,9 @@
         }
       }
     },
+    "Open in New Tab" : {
+      "comment" : "verb; menu item"
+    },
     "Open in New Window" : {
       "comment" : "verb; button\nverb; menu item",
       "localizations" : {
