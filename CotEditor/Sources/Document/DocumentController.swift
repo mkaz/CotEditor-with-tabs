@@ -310,7 +310,7 @@ protocol AdditionalDocumentPreparing: NSDocument {
         
         switch item.action {
             case #selector(newDocumentAsTab):
-                return self.currentDocument is TextDocument
+                return self.currentDocument is TextDocument || self.currentDocument is DirectoryDocument
             default:
                 break
         }
@@ -424,6 +424,11 @@ protocol AdditionalDocumentPreparing: NSDocument {
     
     /// Opens a new document as a tab in the existing frontmost window.
     @IBAction func newDocumentAsTab(_ sender: Any?) {
+        
+        if let directoryDocument = self.currentDocument as? DirectoryDocument {
+            directoryDocument.newWindowForTab(sender)
+            return
+        }
         
         DocumentWindow.tabbingPreference = .always
         self.newDocument(sender)

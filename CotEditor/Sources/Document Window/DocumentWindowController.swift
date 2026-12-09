@@ -62,6 +62,11 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate {
         }
     }
     
+    var fileBrowserViewController: FileBrowserViewController? {
+        
+        (self.contentViewController as? WindowContentViewController)?.fileBrowserViewController
+    }
+    
     
     // MARK: Private Properties
     
@@ -106,10 +111,7 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate {
         window.animationBehavior = .documentWindow
         window.setFrameAutosaveName(self.windowAutosaveName)
         window.setFrameUsingName(self.windowAutosaveName)
-        
-        if self.isDirectoryDocument {
-            window.tabbingMode = .disallowed
-        }
+        window.tabbingIdentifier = self.windowAutosaveName
         
         // set window size
         if let frameSize = Self.userFrameSize(for: window) {
@@ -189,6 +191,55 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate {
     }
     
     
+    // MARK: Public Methods
+    
+    /// Copies sidebar state from another window controller of the same directory document.
+    ///
+    /// - Parameter source: The source window controller to copy sidebar state from.
+    func copySidebarState(from source: DocumentWindowController) {
+        
+        guard
+            let sourceContent = source.contentViewController as? WindowContentViewController,
+            let targetContent = self.contentViewController as? WindowContentViewController
+        else { return }
+        
+        targetContent.copySidebarState(from: sourceContent)
+    }
+    
+    
+    /// Updates the native macOS tab title and tooltip for a directory document window.
+    func updateDirectoryTabMetadata() {
+        
+        guard self.isDirectoryDocument, let window = self.window else { return }
+        
+        if let fileDocument = self.fileDocument {
+            let title = fileDocument.fileURL?.lastPathComponent ?? fileDocument.displayName ?? ""
+            let fileURLs = self.directoryDocument?.tabFileURLs ?? []
+            let uniqueDirectory = fileDocument.fileURL?
+                .firstUniqueDirectoryURL(in: fileURLs)
+                .map { FileManager.default.displayName(atPath: $0.path(percentEncoded: false)) }
+            
+            window.tab.title = if let uniqueDirectory {
+                title + " \u{2014} " + uniqueDirectory  // EM DASH
+            } else {
+                title
+            }
+            
+            if let fileURL = fileDocument.fileURL,
+               let rootURL = self.directoryDocument?.fileURL,
+               rootURL.isAncestor(of: fileURL)
+            {
+                window.tab.toolTip = fileURL.path(relativeTo: rootURL)
+            } else {
+                window.tab.toolTip = fileDocument.fileURL?.path(percentEncoded: false)
+            }
+        } else {
+            window.tab.title = nil
+            window.tab.toolTip = self.directoryDocument?.fileURL?.path(percentEncoded: false)
+        }
+    }
+    
+    
     // MARK: Window Controller Methods
     
     override unowned(unsafe) var document: AnyObject? {
@@ -236,6 +287,7 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate {
             self.window?.subtitle = self.fileDocument?.fileURL?.lastPathComponent
                 ?? self.fileDocument?.displayName
                 ?? ""
+            self.updateDirectoryTabMetadata()
         }
     }
     
@@ -257,6 +309,18 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate {
         }
         
         return (frame.size != newFrame.size) ? frame : newFrame
+    }
+    
+    
+    func windowDidBecomeMain(_ notification: Notification) {
+        
+        self.directoryDocument?.windowControllerDidBecomeActive(self)
+    }
+    
+    
+    func windowWillClose(_ notification: Notification) {
+        
+        self.directoryDocument?.windowControllerWillClose(self)
     }
     
     
@@ -350,7 +414,10 @@ final class DocumentWindowController: NSWindowController, NSWindowDelegate {
         self.fileDocumentNameObserver = nil
         if self.isDirectoryDocument {
             self.fileDocumentNameObserver = document?.publisher(for: \.fileURL, options: .initial)
-                .sink { [weak self] _ in self?.synchronizeWindowTitleWithDocumentName() }
+                .sink { [weak self] _ in
+                    self?.synchronizeWindowTitleWithDocumentName()
+                    self?.directoryDocument?.synchronizeTabTitles()
+                }
         }
         
         // observe document's syntax change for toolbar

@@ -51,6 +51,8 @@ final class FileBrowserViewController: NSViewController, NSMenuItemValidation {
     
     private var contextMenuSession = 0
     private var isContextMenuShown = false
+    private var isUpdatingSelectionProgrammatically = false
+    private var isSyncingExpansion = false
     private var needsFilterExpansion = false
     
     private var filterTask: Task<Void, any Error>?
@@ -66,8 +68,6 @@ final class FileBrowserViewController: NSViewController, NSMenuItemValidation {
         self.showsHiddenFiles = UserDefaults.standard[.fileBrowserShowsHiddenFiles]
         
         super.init(nibName: nil, bundle: nil)
-        
-        document.fileBrowserViewController = self
     }
     
     
@@ -196,6 +196,9 @@ final class FileBrowserViewController: NSViewController, NSMenuItemValidation {
                        action: #selector(showInFinder), keyEquivalent: ""),
             .separator(),
             
+            NSMenuItem(title: String(localized: "Open in New Tab", table: "Document", comment: "verb; menu item"),
+                       systemImage: "plus.rectangle.on.rectangle",
+                       action: #selector(openInNewTab), keyEquivalent: ""),
             NSMenuItem(title: String(localized: "Open in New Window", table: "Document", comment: "verb; menu item"),
                        systemImage: "macwindow.badge.plus",
                        action: #selector(openInNewWindow), keyEquivalent: ""),
@@ -333,11 +336,70 @@ final class FileBrowserViewController: NSViewController, NSMenuItemValidation {
     func selectCurrentDocument() {
         
         guard
-            let fileURL = self.document.currentDocument?.fileURL,
+            let fileURL = self.representedDocument?.fileURL,
             let node = self.document.fileNode?.node(at: fileURL)
         else { return }
         
+        self.isUpdatingSelectionProgrammatically = true
+        defer { self.isUpdatingSelectionProgrammatically = false }
+        
         self.select(node: node)
+    }
+    
+    
+    /// Clears the selection in the outline view.
+    func clearSelection() {
+        
+        guard self.isViewLoaded else { return }
+        
+        self.isUpdatingSelectionProgrammatically = true
+        defer { self.isUpdatingSelectionProgrammatically = false }
+        
+        self.outlineView.deselectAll(nil)
+    }
+    
+    
+    /// Copies expanded folder state from another file browser of the same directory document.
+    ///
+    /// - Parameter source: The source file browser to copy expansion state from.
+    func copyExpandedState(from source: FileBrowserViewController) {
+        
+        guard source.isViewLoaded else { return }
+        
+        self.loadViewIfNeeded()
+        self.isSyncingExpansion = true
+        defer { self.isSyncingExpansion = false }
+        
+        self.outlineView.reloadData()
+        for row in 0..<source.outlineView.numberOfRows {
+            guard
+                let node = source.outlineView.item(atRow: row) as? FileNode,
+                node.file.isDirectory,
+                source.outlineView.isItemExpanded(node)
+            else { continue }
+            
+            self.outlineView.expandItem(node)
+        }
+    }
+    
+    
+    /// Applies a folder expansion state change initiated in a sibling tab's file browser.
+    ///
+    /// - Parameters:
+    ///   - node: The folder node to expand or collapse.
+    ///   - isExpanded: Whether the folder should be expanded.
+    func setFolderExpansion(_ node: FileNode, isExpanded: Bool) {
+        
+        guard self.isViewLoaded, !self.isFiltering else { return }
+        
+        self.isSyncingExpansion = true
+        defer { self.isSyncingExpansion = false }
+        
+        if isExpanded {
+            self.outlineView.expandItem(node)
+        } else {
+            self.outlineView.collapseItem(node)
+        }
     }
     
     
@@ -411,6 +473,9 @@ final class FileBrowserViewController: NSViewController, NSMenuItemValidation {
                 
             case #selector(openWithExternalEditor):
                 menuItem.isHidden = !self.targetNodes(for: menuItem).contains { !$0.file.isFolder }
+                
+            case #selector(openInNewTab):
+                menuItem.isHidden = !self.targetNodes(for: menuItem).contains { !$0.file.isDirectory }
                 
             case #selector(openInNewWindow):
                 menuItem.isHidden = self.targetRows(for: menuItem).isEmpty
@@ -488,7 +553,7 @@ final class FileBrowserViewController: NSViewController, NSMenuItemValidation {
         alert.addButton(withTitle: String(localized: .cancel))
         alert.buttons.first?.keyEquivalent = ""
         
-        guard let window = self.document.windowForSheet else { return }
+        guard let window = self.view.window ?? self.document.windowForSheet else { return }
         
         Task {
             let returnCode = await alert.beginSheetModal(for: window)
@@ -518,6 +583,26 @@ final class FileBrowserViewController: NSViewController, NSMenuItemValidation {
         guard !nodes.isEmpty else { return }
         
         NSWorkspace.shared.openWithOtherApplication(nodes.map(\.file.fileURL))
+    }
+    
+    
+    /// Opens the selected items in new native tabs within the project window.
+    @IBAction func openInNewTab(_ sender: Any?) {
+        
+        let nodes = self.targetNodes(for: sender).filter { !$0.file.isDirectory }
+        
+        guard !nodes.isEmpty else { return }
+        
+        let sourceWindowController = self.view.window?.windowController as? DocumentWindowController
+        
+        Task {
+            for (index, node) in nodes.enumerated() {
+                await self.document.openDocument(at: node.file.fileURL,
+                                                 prefersOriginal: node.file.isAlias && !node.file.isFolder,
+                                                 inNewTab: true,
+                                                 sourceWindowController: (index == 0) ? sourceWindowController : nil)
+            }
+        }
     }
     
     
@@ -553,6 +638,7 @@ final class FileBrowserViewController: NSViewController, NSMenuItemValidation {
             let parent = self.outlineParentItem(for: folderNode)
             self.outlineView.insertItems(at: [index], inParent: parent, withAnimation: .slideDown)
         }
+        self.document.notifySiblingFileBrowsers(at: folderNode, excluding: self)
         self.select(node: node, edit: true)
     }
     
@@ -578,6 +664,7 @@ final class FileBrowserViewController: NSViewController, NSMenuItemValidation {
             let parent = self.outlineParentItem(for: folderNode)
             self.outlineView.insertItems(at: [index], inParent: parent, withAnimation: .slideDown)
         }
+        self.document.notifySiblingFileBrowsers(at: folderNode, excluding: self)
         self.select(node: node, edit: true)
     }
     
@@ -608,6 +695,7 @@ final class FileBrowserViewController: NSViewController, NSMenuItemValidation {
             let parent = self.outlineParentItem(for: newNode.parent)
             self.outlineView.insertItems(at: [index], inParent: parent, withAnimation: .slideDown)
         }
+        self.document.notifySiblingFileBrowsers(at: newNode.parent, excluding: self)
         self.select(node: newNode)
     }
     
@@ -906,12 +994,18 @@ final class FileBrowserViewController: NSViewController, NSMenuItemValidation {
         guard !nodes.isEmpty else { return }
         
         self.outlineView.beginUpdates()
+        var affectedParents: [FileNode] = []
         for node in nodes {
+            let parentNode = node.parent
             do {
                 try self.document.trashItem(node)
             } catch {
                 self.presentErrorAsSheet(error)
                 continue
+            }
+            
+            if let parentNode, !affectedParents.contains(where: { $0 === parentNode }) {
+                affectedParents.append(parentNode)
             }
             
             let parent = self.outlineView.parent(forItem: node)
@@ -922,6 +1016,9 @@ final class FileBrowserViewController: NSViewController, NSMenuItemValidation {
             self.outlineView.removeItems(at: [index], inParent: parent, withAnimation: .slideUp)
         }
         self.outlineView.endUpdates()
+        for parentNode in affectedParents {
+            self.document.notifySiblingFileBrowsers(at: parentNode, excluding: self)
+        }
         AudioServicesPlaySystemSound(.moveToTrash)
     }
     
@@ -948,6 +1045,14 @@ final class FileBrowserViewController: NSViewController, NSMenuItemValidation {
         let showsSeparator = (clipView.documentVisibleRect.maxY < clipView.documentRect.maxY)
         
         self.bottomSeparator.animator().alphaValue = showsSeparator ? 1 : 0
+    }
+    
+    
+    /// The file document displayed in this file browser's own window tab.
+    private var representedDocument: DataDocument? {
+        
+        (self.viewIfLoaded?.window?.windowController as? DocumentWindowController)?.fileDocument
+            ?? self.document.currentDocument
     }
 }
 
@@ -1077,6 +1182,10 @@ extension FileBrowserViewController: NSOutlineViewDataSource {
             didProcess = true
         }
         self.outlineView.endUpdates()
+        
+        if didProcess {
+            self.document.notifySiblingFileBrowsers(at: self.document.fileNode, excluding: self)
+        }
         
         return didProcess
     }
@@ -1221,6 +1330,8 @@ extension FileBrowserViewController: NSOutlineViewDelegate {
             QLPreviewPanel.shared().reloadData()
         }
         
+        guard !self.isUpdatingSelectionProgrammatically else { return }
+        
         let outlineView = notification.object as! NSOutlineView
         
         guard
@@ -1229,8 +1340,12 @@ extension FileBrowserViewController: NSOutlineViewDelegate {
             !node.file.isDirectory
         else { return }
         
+        let sourceWindowController = self.view.window?.windowController as? DocumentWindowController
+        
         Task {
-            await self.document.openDocument(at: node.file.fileURL, prefersOriginal: node.file.isAlias && !node.file.isFolder)
+            await self.document.openDocument(at: node.file.fileURL,
+                                             prefersOriginal: node.file.isAlias && !node.file.isFolder,
+                                             sourceWindowController: sourceWindowController)
         }
     }
     
@@ -1254,6 +1369,20 @@ extension FileBrowserViewController: NSOutlineViewDelegate {
             Task {
                 self.expandingNodes[node] = nil
             }
+            if !self.isSyncingExpansion, !self.isFiltering {
+                self.document.didToggleFolderExpansion(node, isExpanded: true, from: self)
+            }
+        }
+    }
+    
+    
+    func outlineViewItemDidCollapse(_ notification: Notification) {
+        
+        if let node = notification.userInfo?["NSObject"] as? FileNode,
+           !self.isSyncingExpansion,
+           !self.isFiltering
+        {
+            self.document.didToggleFolderExpansion(node, isExpanded: false, from: self)
         }
     }
 }
@@ -1305,6 +1434,7 @@ extension FileBrowserViewController: NSTextFieldDelegate {
         if let newIndex = self.index(of: node, in: node.parent), newIndex != oldIndex {
             self.outlineView.moveItem(at: oldIndex, inParent: parent, to: newIndex, inParent: parent)
         }
+        self.document.notifySiblingFileBrowsers(at: node.parent, excluding: self)
         
         return true
     }

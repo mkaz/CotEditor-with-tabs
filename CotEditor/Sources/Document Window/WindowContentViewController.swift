@@ -35,6 +35,7 @@ final class WindowContentViewController: NSSplitViewController, NSToolbarItemVal
     
     var document: DataDocument?  { didSet { self.updateDocument() } }
     var documentViewController: DocumentViewController?  { self.contentViewController.hostedViewController as? DocumentViewController }
+    var fileBrowserViewController: FileBrowserViewController?  { self.sidebarViewController?.fileBrowserViewController }
     
     
     // MARK: Private Properties
@@ -42,6 +43,8 @@ final class WindowContentViewController: NSSplitViewController, NSToolbarItemVal
     private let directoryDocument: DirectoryDocument?
     
     private var sidebarStateCache: Bool?
+    private var initialSidebarCollapsed: Bool?
+    private var initialSidebarPaneIndex: Int?
     private let statusBarModel: StatusBar.Model
     
     private var sidebarViewItem: NSSplitViewItem?
@@ -145,8 +148,14 @@ final class WindowContentViewController: NSSplitViewController, NSToolbarItemVal
             self.splitView.identifier = NSUserInterfaceItemIdentifier(autosaveName)
             self.splitView.autosaveName = autosaveName
             
-            // keep open sidebar at the beginning
-            self.sidebarViewItem?.isCollapsed = false
+            // keep open sidebar at the beginning unless inherited from another tab
+            self.sidebarViewItem?.isCollapsed = self.initialSidebarCollapsed ?? false
+            self.initialSidebarCollapsed = nil
+            
+            if let initialSidebarPaneIndex = self.initialSidebarPaneIndex {
+                self.sidebarViewController?.selectedTabViewItemIndex = initialSidebarPaneIndex
+                self.initialSidebarPaneIndex = nil
+            }
             
             // move focus to the editor
             // -> The editor doesn’t automatically receive focus
@@ -308,6 +317,36 @@ final class WindowContentViewController: NSSplitViewController, NSToolbarItemVal
         
         self.inspectorViewItem.animator().isCollapsed = false
         self.inspectorViewController.selectedTabViewItemIndex = pane.rawValue
+    }
+    
+    
+    /// Copies sidebar visibility, selected pane, and expanded folder state from another window controller's content view controller.
+    ///
+    /// - Parameter source: The source content view controller to copy sidebar state from.
+    func copySidebarState(from source: WindowContentViewController) {
+        
+        self.loadViewIfNeeded()
+        
+        if let sourceSidebarItem = source.sidebarViewItem {
+            let isCollapsed = sourceSidebarItem.isCollapsed
+            self.initialSidebarCollapsed = isCollapsed
+            self.sidebarViewItem?.isCollapsed = isCollapsed
+        }
+        
+        if let sourceSidebar = source.sidebarViewController,
+           let targetSidebar = self.sidebarViewController
+        {
+            targetSidebar.loadViewIfNeeded()
+            let paneIndex = sourceSidebar.selectedTabViewItemIndex
+            self.initialSidebarPaneIndex = paneIndex
+            targetSidebar.selectedTabViewItemIndex = paneIndex
+            
+            if let sourceBrowser = sourceSidebar.fileBrowserViewController,
+               let targetBrowser = targetSidebar.fileBrowserViewController
+            {
+                targetBrowser.copyExpandedState(from: sourceBrowser)
+            }
+        }
     }
     
     

@@ -98,6 +98,268 @@ struct DirectoryDocumentTests {
     }
     
     
+    @Test @MainActor func directoryWindowAllowsNativeTabbing() throws {
+        
+        let rootURL = try FileManager.default.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        
+        let document = DirectoryDocument()
+        defer { document.close() }
+        document.fileURL = rootURL
+        try document.read(from: rootURL, ofType: "public.folder")
+        document.makeWindowControllers()
+        
+        let window = try #require(document.directoryWindowControllers.first?.window)
+        #expect(window.tabbingMode != .disallowed)
+        #expect(window.tabbingIdentifier == "DirectoryDocument")
+    }
+    
+    
+    @Test @MainActor func openingDocumentsUsesNativeWindowTabs() async throws {
+        
+        let rootURL = try FileManager.default.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        
+        let firstURL = rootURL.appending(path: "first.txt", directoryHint: .notDirectory)
+        let secondURL = rootURL.appending(path: "second.txt", directoryHint: .notDirectory)
+        let thirdURL = rootURL.appending(path: "third.txt", directoryHint: .notDirectory)
+        try Data("first".utf8).write(to: firstURL)
+        try Data("second".utf8).write(to: secondURL)
+        try Data("third".utf8).write(to: thirdURL)
+        
+        let document = DirectoryDocument()
+        defer { document.close() }
+        document.fileURL = rootURL
+        try document.read(from: rootURL, ofType: "public.folder")
+        document.makeWindowControllers()
+        
+        DocumentWindow.tabbingPreference = .always
+        defer { DocumentWindow.tabbingPreference = nil }
+        
+        // first file fills the initial empty tab
+        #expect(await document.openDocument(at: firstURL))
+        #expect(document.directoryWindowControllers.count == 1)
+        #expect(document.currentDocument?.fileURL == firstURL)
+        let firstWindow = try #require(document.directoryWindowControllers.first?.window)
+        #expect(firstWindow.tab.title == "first.txt")
+        
+        // reopening the currently active file does not create a duplicate tab
+        #expect(await document.openDocument(at: firstURL))
+        #expect(document.directoryWindowControllers.count == 1)
+        
+        // opening a second file creates a second native tab in the same tab group
+        #expect(await document.openDocument(at: secondURL))
+        #expect(document.directoryWindowControllers.count == 2)
+        #expect(document.currentDocument?.fileURL == secondURL)
+        let secondWindow = try #require(document.directoryWindowControllers.last?.window)
+        #expect(firstWindow.tabGroup === secondWindow.tabGroup)
+        #expect(firstWindow.tabGroup?.windows.count == 2)
+        #expect(firstWindow.tabGroup?.selectedWindow === secondWindow)
+        #expect(secondWindow.tab.title == "second.txt")
+        
+        // reopening an already-open tab selects it without creating another tab
+        #expect(await document.openDocument(at: firstURL))
+        #expect(document.directoryWindowControllers.count == 2)
+        #expect(document.currentDocument?.fileURL == firstURL)
+        #expect(firstWindow.tabGroup?.selectedWindow === firstWindow)
+        
+        // "Automatically" (.inFullScreen) also opens in a native tab
+        DocumentWindow.tabbingPreference = .inFullScreen
+        #expect(await document.openDocument(at: thirdURL))
+        #expect(document.directoryWindowControllers.count == 3)
+        #expect(firstWindow.tabGroup?.windows.count == 3)
+        #expect(document.currentDocument?.fileURL == thirdURL)
+    }
+    
+    
+    @Test @MainActor func manualTabbingReplacesActiveTabUnlessExplicitlyOpenedInNewTab() async throws {
+        
+        let rootURL = try FileManager.default.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        
+        let firstURL = rootURL.appending(path: "first.txt", directoryHint: .notDirectory)
+        let secondURL = rootURL.appending(path: "second.txt", directoryHint: .notDirectory)
+        let thirdURL = rootURL.appending(path: "third.txt", directoryHint: .notDirectory)
+        try Data("first".utf8).write(to: firstURL)
+        try Data("second".utf8).write(to: secondURL)
+        try Data("third".utf8).write(to: thirdURL)
+        
+        let document = DirectoryDocument()
+        defer { document.close() }
+        document.fileURL = rootURL
+        try document.read(from: rootURL, ofType: "public.folder")
+        document.makeWindowControllers()
+        
+        DocumentWindow.tabbingPreference = .manual
+        defer { DocumentWindow.tabbingPreference = nil }
+        
+        #expect(await document.openDocument(at: firstURL))
+        #expect(document.directoryWindowControllers.count == 1)
+        
+        // normal open replaces the active tab
+        #expect(await document.openDocument(at: secondURL))
+        #expect(document.directoryWindowControllers.count == 1)
+        #expect(document.currentDocument?.fileURL == secondURL)
+        
+        // explicit Open in New Tab creates a native tab even when preference is manual
+        #expect(await document.openDocument(at: thirdURL, inNewTab: true))
+        #expect(document.directoryWindowControllers.count == 2)
+        #expect(document.tabFileURLs == [secondURL, thirdURL])
+        #expect(document.currentDocument?.fileURL == thirdURL)
+    }
+    
+    
+    @Test @MainActor func openNewTabCreatesEmptyNativeTabInSameTabGroup() async throws {
+        
+        let rootURL = try FileManager.default.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        
+        let firstURL = rootURL.appending(path: "first.txt", directoryHint: .notDirectory)
+        let secondURL = rootURL.appending(path: "second.txt", directoryHint: .notDirectory)
+        try Data("first".utf8).write(to: firstURL)
+        try Data("second".utf8).write(to: secondURL)
+        
+        let document = DirectoryDocument()
+        defer { document.close() }
+        document.fileURL = rootURL
+        try document.read(from: rootURL, ofType: "public.folder")
+        document.makeWindowControllers()
+        
+        #expect(await document.openDocument(at: firstURL, inNewTab: true))
+        let firstWindow = try #require(document.directoryWindowControllers.first?.window)
+        
+        let emptyController = document.openNewTab()
+        let emptyWindow = try #require(emptyController.window)
+        #expect(document.directoryWindowControllers.count == 2)
+        #expect(emptyController.fileDocument == nil)
+        #expect(document.currentDocument == nil)
+        #expect(firstWindow.tabGroup === emptyWindow.tabGroup)
+        #expect(firstWindow.tabGroup?.selectedWindow === emptyWindow)
+        
+        // opening a file while on an empty tab reuses that empty tab
+        #expect(await document.openDocument(at: secondURL, inNewTab: true))
+        #expect(document.directoryWindowControllers.count == 2)
+        #expect(emptyController.fileDocument?.fileURL == secondURL)
+        #expect(document.currentDocument?.fileURL == secondURL)
+    }
+    
+    
+    @Test @MainActor func nativeTabTitlesDisambiguateDuplicateFilenames() async throws {
+        
+        let rootURL = try FileManager.default.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        
+        let alphaDir = rootURL.appending(path: "Alpha", directoryHint: .isDirectory)
+        let betaDir = rootURL.appending(path: "Beta", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: alphaDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: betaDir, withIntermediateDirectories: true)
+        
+        let alphaFile = alphaDir.appending(path: "index.txt", directoryHint: .notDirectory)
+        let betaFile = betaDir.appending(path: "index.txt", directoryHint: .notDirectory)
+        try Data("alpha".utf8).write(to: alphaFile)
+        try Data("beta".utf8).write(to: betaFile)
+        
+        let document = DirectoryDocument()
+        defer { document.close() }
+        document.fileURL = rootURL
+        try document.read(from: rootURL, ofType: "public.folder")
+        document.makeWindowControllers()
+        
+        #expect(await document.openDocument(at: alphaFile, inNewTab: true))
+        let firstWindow = try #require(document.directoryWindowControllers[safe: 0]?.window)
+        #expect(firstWindow.tab.title == "index.txt")
+        #expect(firstWindow.tab.toolTip == "Alpha/index.txt")
+        
+        #expect(await document.openDocument(at: betaFile, inNewTab: true))
+        let secondWindow = try #require(document.directoryWindowControllers[safe: 1]?.window)
+        #expect(firstWindow.tab.title == "index.txt \u{2014} Alpha")
+        #expect(secondWindow.tab.title == "index.txt \u{2014} Beta")
+        #expect(secondWindow.tab.toolTip == "Beta/index.txt")
+    }
+    
+    
+    @Test @MainActor func openingPreviewAsPlainTextReplacesTabInPlace() async throws {
+        
+        let rootURL = try FileManager.default.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        
+        let plistURL = rootURL.appending(path: "data.plist", directoryHint: .notDirectory)
+        let binaryPlist = try PropertyListSerialization.data(fromPropertyList: ["key": "value"], format: .binary, options: 0)
+        try binaryPlist.write(to: plistURL)
+        
+        let document = DirectoryDocument()
+        defer { document.close() }
+        document.fileURL = rootURL
+        try document.read(from: rootURL, ofType: "public.folder")
+        document.makeWindowControllers()
+        
+        #expect(await document.openDocument(at: plistURL, inNewTab: true))
+        #expect(document.directoryWindowControllers.count == 1)
+        #expect(document.currentDocument is PreviewDocument)
+        
+        #expect(await document.openDocument(at: plistURL, asPlainText: true, inNewTab: true))
+        #expect(document.directoryWindowControllers.count == 1)
+        #expect(document.currentDocument is TextDocument)
+    }
+    
+    
+    @Test @MainActor func trashingDocumentClosesItsNativeTab() async throws {
+        
+        let rootURL = try FileManager.default.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        
+        let firstURL = rootURL.appending(path: "first.txt", directoryHint: .notDirectory)
+        let secondURL = rootURL.appending(path: "second.txt", directoryHint: .notDirectory)
+        try Data("first".utf8).write(to: firstURL)
+        try Data("second".utf8).write(to: secondURL)
+        
+        let document = DirectoryDocument()
+        defer { document.close() }
+        document.fileURL = rootURL
+        try document.read(from: rootURL, ofType: "public.folder")
+        document.makeWindowControllers()
+        
+        #expect(await document.openDocument(at: firstURL, inNewTab: true))
+        #expect(await document.openDocument(at: secondURL, inNewTab: true))
+        #expect(document.directoryWindowControllers.count == 2)
+        
+        let secondNode = try #require(document.fileNode?.node(at: secondURL))
+        try document.trashItem(secondNode)
+        
+        #expect(document.directoryWindowControllers.count == 1)
+        #expect(document.currentDocument?.fileURL == firstURL)
+    }
+    
+    
+    @Test @MainActor func closingNativeTabDisposesItsDocument() async throws {
+        
+        let rootURL = try FileManager.default.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        
+        let firstURL = rootURL.appending(path: "first.txt", directoryHint: .notDirectory)
+        let secondURL = rootURL.appending(path: "second.txt", directoryHint: .notDirectory)
+        try Data("first".utf8).write(to: firstURL)
+        try Data("second".utf8).write(to: secondURL)
+        
+        let document = DirectoryDocument()
+        defer { document.close() }
+        document.fileURL = rootURL
+        try document.read(from: rootURL, ofType: "public.folder")
+        document.makeWindowControllers()
+        
+        #expect(await document.openDocument(at: firstURL, inNewTab: true))
+        #expect(await document.openDocument(at: secondURL, inNewTab: true))
+        #expect(document.directoryWindowControllers.count == 2)
+        
+        let secondController = try #require(document.directoryWindowControllers.last)
+        secondController.close()
+        
+        #expect(document.directoryWindowControllers.count == 1)
+        #expect(document.currentDocument?.fileURL == firstURL)
+        #expect(NSDocumentController.shared.document(for: secondURL) == nil)
+    }
+    
+    
     // MARK: Private Methods
     
     private struct MoveConflictTreeURLs {
